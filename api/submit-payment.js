@@ -1,4 +1,8 @@
+
+import { createClient } from "@supabase/supabase-js";
+
 export default async function handler(req, res) {
+
   if (req.method !== "POST") {
     return res.status(405).json({
       success: false,
@@ -15,68 +19,73 @@ export default async function handler(req, res) {
       profile
     } = req.body || {};
 
-    console.log("SUBMIT PAYMENT BODY:", {
-      paymentId,
-      utr,
-      email,
-      whatsapp,
-      profile
-    });
-
-    if (!paymentId || !utr || !email) {
+    // Validate payment information
+    if (!paymentId || !utr || !email || !whatsapp) {
       return res.status(400).json({
         success: false,
-        message: "Payment ID, UTR and email are required"
+        message: "Please provide all required payment details."
       });
     }
 
-    const payment = {
-      paymentId,
-      utr,
-      email,
-      whatsapp: whatsapp || "",
-      profile: profile || {},
-      amount: 199,
-      status: "PAYMENT_SUBMITTED",
-      createdAt: new Date().toISOString()
-    };
+    const supabaseUrl = process.env.SUPABASE_URL;
+    const supabaseKey = process.env.SUPABASE_SECRET_KEY;
 
-    console.log("PAYMENT OBJECT BEFORE REDIS:", payment);
+    if (!supabaseUrl || !supabaseKey) {
+      throw new Error("Supabase configuration missing.");
+    }
 
-    const redisResponse = await fetch(
-      `${process.env.KV_REST_API_URL}/set/payment:${paymentId}`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.KV_REST_API_TOKEN}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          value: JSON.stringify(payment)
-        })
-      }
+    // Connect to Supabase
+    const supabase = createClient(
+      supabaseUrl,
+      supabaseKey
     );
 
-    const redisResult = await redisResponse.text();
+    // Store payment submission
+    const { data, error } = await supabase
+      .from("payment_submissions")
+      .insert({
+        payment_id: paymentId,
+        utr: utr.trim(),
+        email: email.trim().toLowerCase(),
+        whatsapp: whatsapp.trim(),
+        profile: profile || {},
+        amount: 199,
+        status: "PAYMENT_SUBMITTED"
+      })
+      .select("payment_id")
+      .single();
 
-    console.log("REDIS SAVE RESPONSE:", redisResult);
+    if (error) {
+      console.error("Supabase insert error:", {
+        code: error.code,
+        message: error.message
+      });
 
-    if (!redisResponse.ok) {
-      throw new Error("Database save failed");
+      if (error.code === "23505") {
+        return res.status(409).json({
+          success: false,
+          message: "This payment ID or UTR has already been submitted."
+        });
+      }
+
+      throw new Error("Unable to save payment submission.");
     }
+
+    console.log("Payment submission saved:", data.payment_id);
 
     return res.status(200).json({
       success: true,
-      message: "Payment submitted successfully",
-      paymentId
+      message: "Payment submitted for manual verification.",
+      paymentId: data.payment_id
     });
 
   } catch (error) {
-    console.error("SUBMIT PAYMENT ERROR:", error);
+
+    console.error("PAYMENT SUBMISSION ERROR:", error);
 
     return res.status(500).json({
       success: false,
-      message: "Something went wrong"
+      message: error.message || "Payment submission failed."
     });
   }
 }
