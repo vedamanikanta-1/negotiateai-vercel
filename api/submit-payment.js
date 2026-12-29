@@ -1,91 +1,73 @@
+const { createClient } = require('@supabase/supabase-js');
 
-import { createClient } from "@supabase/supabase-js";
+// Simple in-memory rate limiter per warm serverless instance (max 5 requests / 10 mins per IP)
+const rateMap = new Map();
 
-export default async function handler(req, res) {
-
-  if (req.method !== "POST") {
-    return res.status(405).json({
-      success: false,
-      message: "Method not allowed"
-    });
+module.exports = async function handler(req, res) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  const ip = (req.headers['x-forwarded-for'] || 'unknown').split(',')[0].trim();
+  const now = Date.now();
+  const windowMs = 10 * 60 * 1000;
+  const recent = (rateMap.get(ip) || []).filter((t) => now - t < windowMs);
+  if (recent.length >= 5) {
+    return res.status(429).json({ error: 'Too many submissions. Please wait 10 minutes and try again.' });
+  }
+  recent.push(now);
+  rateMap.set(ip, recent);
+
+  const supabaseUrl = process.env.SUPABASE_URL;
+  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!supabaseUrl || !supabaseKey) {
+    return res.status(500).json({ error: 'Server database configuration is missing.' });
+  }
+
+  const supabase = createClient(supabaseUrl, supabaseKey);
+
   try {
-    const {
-      paymentId,
-      utr,
-      email,
-      whatsapp,
-      profile
-    } = req.body || {};
+    const { utr, mobile, email, profile } = req.body || {};
 
-    // Validate payment information
-    if (!paymentId || !utr || !email || !whatsapp) {
-      return res.status(400).json({
-        success: false,
-        message: "Please provide all required payment details."
-      });
+    const cleanUtr = String(utr || '').trim();
+    const cleanMobile = String(mobile || '').replace(/\D/g, '').slice(-10);
+    const cleanEmail = String(email || '').trim();
+
+    if (!/^\d{12}$/.test(cleanUtr)) {
+      return res.status(400).json({ error: 'Please enter a valid 12-digit UPI UTR / Reference number.' });
+    }
+    if (cleanMobile.length !== 10) {
+      return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
+    }
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    if (!profile || !profile.jobTitle) {
+      return res.status(400).json({ error: 'Profile details missing. Please run "Analyze My Market Salary" first.' });
     }
 
-    const supabaseUrl = process.env.SUPABASE_URL;
-    const supabaseKey = process.env.SUPABASE_SECRET_KEY;
-
-    if (!supabaseUrl || !supabaseKey) {
-      throw new Error("Supabase configuration missing.");
-    }
-
-    // Connect to Supabase
-    const supabase = createClient(
-      supabaseUrl,
-      supabaseKey
-    );
-
-    // Store payment submission
-    const { data, error } = await supabase
-      .from("payment_submissions")
-      .insert({
-        payment_id: paymentId,
-        utr: utr.trim(),
-        email: email.trim().toLowerCase(),
-        whatsapp: whatsapp.trim(),
-        profile: profile || {},
-        amount: 199,
-        status: "PAYMENT_SUBMITTED"
-      })
-      .select("payment_id")
-      .single();
+    const { error } = await supabase.from('payment_submissions').insert([
+      {
+        utr: cleanUtr,
+        mobile: cleanMobile,
+        email: cleanEmail,
+        profile,
+        status: 'pending'
+      }
+    ]);
 
     if (error) {
-      console.error("Supabase insert error:", {
-        code: error.code,
-        message: error.message
-      });
-
-      if (error.code === "23505") {
-        return res.status(409).json({
-          success: false,
-          message: "This payment ID or UTR has already been submitted."
-        });
+      if (error.code === '23505') {
+        return res.status(409).json({ error: 'This UTR has already been submitted. Use "Check Status" below once verified.' });
       }
-
-      throw new Error("Unable to save payment submission.");
+      return res.status(500).json({ error: `Database error: ${error.message}` });
     }
-
-    console.log("Payment submission saved:", data.payment_id);
 
     return res.status(200).json({
       success: true,
-      message: "Payment submitted for manual verification.",
-      paymentId: data.payment_id
+      message: 'Payment submitted! Your UTR will be verified within 15–30 minutes. Return here and enter your UTR + Mobile in "Check Status" to unlock your report.'
     });
-
-  } catch (error) {
-
-    console.error("PAYMENT SUBMISSION ERROR:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: error.message || "Payment submission failed."
-    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Unexpected server error.' });
   }
-}
+};
